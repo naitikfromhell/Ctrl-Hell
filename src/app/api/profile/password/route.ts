@@ -3,15 +3,14 @@ import { prisma } from "@/lib/prisma";
 import { requireApiAuth } from "@/lib/rbac";
 import { changePasswordSchema } from "@/lib/validators/profile";
 import { hashPassword, verifyPassword } from "@/lib/password";
-import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 export async function POST(request: Request) {
   const guard = await requireApiAuth();
   if (!guard.ok) return guard.response;
 
-  const ip = getClientIp(request);
   const rate = await checkRateLimit(
-    `pw-change:${guard.actor.id}:${ip}`,
+    `pw-change:${guard.actor.id}`,
     10,
     15 * 60 * 1000,
   );

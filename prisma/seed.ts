@@ -1,6 +1,7 @@
 import { PrismaClient, UserRole } from "@prisma/client";
 import { HELL_RANKS } from "../src/lib/hell-rank";
 import { hashPassword } from "../src/lib/password";
+import { loadProductionJudgeCases, resolveSeedAdmin } from "./private-seed";
 import { ALL_PROBLEMS } from "./problems";
 import { buildStarterCodesForProblem } from "./problems/starter-gen";
 import { getXpRewardForDifficulty } from "./problems/types";
@@ -85,6 +86,8 @@ const ACHIEVEMENTS_SEED = [
 ];
 
 async function main() {
+  const privateCases = loadProductionJudgeCases(ALL_PROBLEMS);
+  const admin = resolveSeedAdmin();
   console.log("[seed] Seeding Hell Rank definitions...");
   for (const tier of HELL_RANKS) {
     await prisma.hellRankDefinition.upsert({
@@ -125,46 +128,31 @@ async function main() {
     });
   }
 
-  const adminEmail = (
-    process.env.SEED_ADMIN_EMAIL || "admin@ctrlhell.dev"
-  ).toLowerCase();
-  const adminUsername = (
-    process.env.SEED_ADMIN_USERNAME || "hell_architect"
-  ).toLowerCase();
-  const adminPassword =
-    process.env.SEED_ADMIN_PASSWORD || "ChangeMe!CtrlHell2026";
-
-  const existingAdmin = await prisma.user.findUnique({
-    where: { email: adminEmail },
-  });
-
-  if (!existingAdmin) {
-    const passwordHash = await hashPassword(adminPassword);
-    await prisma.user.create({
-      data: {
-        email: adminEmail,
-        username: adminUsername,
-        name: "Hell Architect",
-        passwordHash,
-        role: UserRole.ADMIN,
-        emailVerified: new Date(),
-        bio: "Platform architect and problem curator for Ctrl+Hell.",
-        isProfilePublic: true,
-        xp: 0,
-        hellRankLevel: 1,
-        preferences: {
-          create: {
-            theme: "DARK",
-            preferredLanguage: "CPP20",
-            editorFontSize: 14,
-            editorTabSize: 2,
-          },
+  if (admin) {
+    const { email: adminEmail, username: adminUsername, password: adminPassword, rotate } = admin;
+    const existingAdmin = await prisma.user.findUnique({ where: { email: adminEmail } });
+    if (existingAdmin && existingAdmin.role !== UserRole.ADMIN) {
+      throw new Error("Seed administrator email is already assigned to a non-admin account.");
+    }
+    if (!existingAdmin) {
+      await prisma.user.create({
+        data: {
+          email: adminEmail, username: adminUsername, name: "Hell Architect",
+          passwordHash: await hashPassword(adminPassword), role: UserRole.ADMIN,
+          emailVerified: new Date(), isProfilePublic: false, preferences: { create: {} },
         },
-      },
-    });
-    console.log(`[seed] Created baseline admin account: ${adminEmail} (${adminUsername})`);
+      });
+      console.log("[seed] Created explicitly configured administrator.");
+    } else if (rotate) {
+      await prisma.user.update({ where: { id: existingAdmin.id }, data: {
+        passwordHash: await hashPassword(adminPassword),
+      } });
+      console.log("[seed] Rotated the configured administrator password.");
+    } else {
+      console.log("[seed] Existing administrator retained.");
+    }
   } else {
-    console.log(`[seed] Admin account already present: ${adminEmail}`);
+    console.log("[seed] Admin provisioning skipped: no SEED_ADMIN_PASSWORD configured.");
   }
 
   console.log(`[seed] Seeding ${ALL_PROBLEMS.length} original problems...`);
@@ -178,7 +166,7 @@ async function main() {
         explanation: tc.explanation ?? null,
         orderIndex: i,
       })),
-      ...spec.hiddenCases.map((tc, i) => ({
+      ...(privateCases?.get(spec.slug) ?? spec.hiddenCases).map((tc, i) => ({
         input: tc.input,
         expectedOutput: tc.expectedOutput,
         isPublic: false,
@@ -244,19 +232,17 @@ async function main() {
       })),
     });
 
-    const existingTcCount = await prisma.testCase.count({
+    const currentCases = await prisma.testCase.findMany({
       where: { problemId: problem.id },
+      orderBy: { orderIndex: "asc" },
+      select: { input: true, expectedOutput: true, isPublic: true, explanation: true, orderIndex: true },
     });
-    if (existingTcCount !== allTestCases.length) {
-      await prisma.testCase.deleteMany({
-        where: { problemId: problem.id },
-      });
-      await prisma.testCase.createMany({
-        data: allTestCases.map((tc) => ({
-          problemId: problem.id,
-          ...tc,
-        })),
-      });
+    if (JSON.stringify(currentCases.map((tc) => [tc.input, tc.expectedOutput, tc.isPublic, tc.explanation, tc.orderIndex])) !==
+        JSON.stringify(allTestCases.map((tc) => [tc.input, tc.expectedOutput, tc.isPublic, tc.explanation, tc.orderIndex]))) {
+      await prisma.$transaction([
+        prisma.testCase.deleteMany({ where: { problemId: problem.id } }),
+        prisma.testCase.createMany({ data: allTestCases.map((tc) => ({ problemId: problem.id, ...tc })) }),
+      ]);
     }
   }
 

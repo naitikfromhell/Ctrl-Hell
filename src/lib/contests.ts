@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Prisma, SubmissionVerdict } from "@prisma/client";
 import { prisma } from "./prisma";
 import { createNotification } from "./notifications";
+import { getHellRankForXp } from "./hell-rank";
 
 export type ContestPhase = "UPCOMING" | "LIVE" | "ENDED";
 
@@ -84,6 +85,7 @@ export async function recalculateContestStandings(
   tx: Prisma.TransactionClient,
   contestId: string,
 ) {
+  await tx.$queryRaw`SELECT id FROM "Contest" WHERE id = ${contestId} FOR UPDATE`;
   const contest = await tx.contest.findUnique({
     where: { id: contestId },
     select: {
@@ -285,6 +287,7 @@ export async function finalizeContestRatings(contestId: string): Promise<{
   reason?: string;
 }> {
   return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Contest" WHERE id = ${contestId} FOR UPDATE`;
     const contest = await tx.contest.findUnique({
       where: { id: contestId },
       select: {
@@ -310,7 +313,16 @@ export async function finalizeContestRatings(contestId: string): Promise<{
       return { processed: false, updatedCount: 0, reason: "Contest has not ended yet." };
     }
 
+    // Never finalize ratings while a submission received during the contest is
+    // still in flight. A later refresh/finalization will retry.
+    const pending = await tx.submission.count({ where: {
+      contestId, verdict: { in: ["QUEUED", "RUNNING"] },
+    } });
+    if (pending) return { processed: false, updatedCount: 0, reason: "Contest judging is still in progress." };
+
     await recalculateContestStandings(tx, contest.id);
+    // Lock user rows in deterministic order before reading their ratings.
+    await tx.$queryRaw`SELECT u.id FROM "User" u JOIN "ContestParticipant" cp ON cp."userId" = u.id WHERE cp."contestId" = ${contestId} ORDER BY u.id FOR UPDATE OF u`;
 
     const participants = await tx.contestParticipant.findMany({
       where: { contestId: contest.id },
@@ -381,10 +393,12 @@ export async function finalizeContestRatings(contestId: string): Promise<{
           await tx.userAchievement.create({
             data: { userId: p.userId, achievementId: arenaAchievement.id },
           });
-          await tx.user.update({
+          const updatedUser = await tx.user.update({
             where: { id: p.userId },
             data: { xp: { increment: arenaAchievement.xpBonus } },
+            select: { xp: true },
           });
+          await tx.user.update({ where: { id: p.userId }, data: { hellRankLevel: getHellRankForXp(updatedUser.xp).level } });
         }
       }
 
@@ -404,7 +418,7 @@ export async function finalizeContestRatings(contestId: string): Promise<{
     });
 
     return { processed: true, updatedCount: updates.length };
-  });
+  }, { timeout: 30_000, maxWait: 10_000 });
 }
 
 export async function listContests(userId?: string | null) {

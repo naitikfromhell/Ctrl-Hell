@@ -6,7 +6,7 @@ import { parseCompilerDiagnostics, type CompilerDiagnostic } from "../src/lib/la
 import type { CompilerJobPayload, CompilerJobResult } from "../src/lib/queue";
 
 const SANDBOX_IMAGE =
-  process.env.JUDGE_SANDBOX_IMAGE || "ctrlhell-judge-sandbox:latest";
+  process.env.JUDGE_SANDBOX_IMAGE || process.env.JUDGE_DOCKER_IMAGE || "ctrlhell-judge-sandbox:latest";
 const SECCOMP_PROFILE = path.resolve(
   process.cwd(),
   "docker/judge/seccomp-judge.json",
@@ -22,7 +22,6 @@ interface RawContainerCaseOutput {
   exitCode?: number;
   executionTimeMs?: number;
   peakMemoryKb?: number;
-  results?: RawContainerCaseOutput[];
 }
 
 export interface BatchSandboxCaseInput {
@@ -76,12 +75,18 @@ async function runContainerizedJob(
   const containerMemMb = Math.min(Math.max(runtimeMemoryMb + 512, 768), 1024);
   const memFlag = `${containerMemMb}m`;
 
+  const runtime = process.env.JUDGE_RUNTIME?.trim();
+  // Public deployments must run on a dedicated isolated judge node; the runtime
+  // name is configured by the operator and never taken from user input.
   const runArgs = [
     "run",
     "-i",
     "--rm",
     "--name",
     containerName,
+    "--label",
+    "ctrlhell.sandbox=true",
+    ...(runtime ? ["--runtime", runtime] : []),
     "--network=none",
     "--read-only",
     "--tmpfs",
@@ -100,46 +105,70 @@ async function runContainerizedJob(
     SANDBOX_IMAGE,
   ];
 
-  return await new Promise((resolve) => {
-    const child = spawn("docker", runArgs, {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    let stdout = "";
-    let stderr = "";
+  return await new Promise((resolve, reject) => {
+    const child = spawn("docker", runArgs, { stdio: ["pipe", "pipe", "pipe"] });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let outSize = 0;
+    let errSize = 0;
     let killedByWatchdog = false;
+    let settled = false;
+    let cleanupPromise: Promise<void> | null = null;
     const MAX_CAPTURE = 512 * 1024;
 
+    function cleanupContainer(): Promise<void> {
+      if (!cleanupPromise) cleanupPromise = new Promise((done) => {
+        execFile("docker", ["rm", "-f", containerName], { timeout: 5000 }, () => done());
+      });
+      return cleanupPromise;
+    }
+
+    function abort() {
+      void cleanupContainer();
+      child.kill("SIGKILL");
+    }
+
     child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length < MAX_CAPTURE) {
-        stdout += chunk.toString("utf8");
-      }
+      const keep = chunk.subarray(0, Math.max(0, MAX_CAPTURE - outSize));
+      stdout.push(keep); outSize += keep.length;
+      if (keep.length !== chunk.length) abort();
     });
-
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < MAX_CAPTURE) {
-        stderr += chunk.toString("utf8");
-      }
+      const keep = chunk.subarray(0, Math.max(0, MAX_CAPTURE - errSize));
+      stderr.push(keep); errSize += keep.length;
+      if (keep.length !== chunk.length) abort();
     });
 
-    const timer = setTimeout(() => {
-      killedByWatchdog = true;
-      execFile("docker", ["kill", containerName], () => {});
-    }, hardTimeoutMs);
+    const timer = setTimeout(() => { killedByWatchdog = true; abort(); }, hardTimeoutMs);
+
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      void cleanupContainer();
+      reject(error);
+    });
+    // Closing a container early can cause EPIPE; it must not crash the worker.
+    child.stdin.on("error", () => { if (!settled && !killedByWatchdog) abort(); });
 
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      resolve({ code, stdout, stderr, killedByWatchdog });
+      // Explicitly remove after termination as well, including failed starts.
+      void (async () => { await cleanupPromise; cleanupPromise = null; await cleanupContainer(); })().then(() => {
+        resolve({ code, stdout: Buffer.concat(stdout).toString("utf8"),
+          stderr: Buffer.concat(stderr).toString("utf8"), killedByWatchdog });
+      });
     });
-
-    child.stdin.write(serializedJob, "utf8", () => {
-      child.stdin.end();
-    });
+    child.stdin.end(serializedJob, "utf8");
   });
+
 }
 
-export async function executeInSandbox(
+async function executeSingleCase(
   payload: CompilerJobPayload,
+  memoryLimitMb: number,
 ): Promise<Omit<CompilerJobResult, "jobId" | "status" | "updatedAt">> {
   const safeFiles = payload.files.map((file) => ({
     name: assertSafeRelativeName(file.name),
@@ -156,10 +185,10 @@ export async function executeInSandbox(
       files: safeFiles,
       stdin: payload.stdin,
       timeoutMs: payload.timeoutMs,
-      memoryLimitMb: 256,
+      memoryLimitMb,
     }),
     hardTimeoutMs,
-    256,
+    memoryLimitMb,
   );
 
   if (runResult.killedByWatchdog) {
@@ -184,8 +213,7 @@ export async function executeInSandbox(
     return {
       verdict: "INTERNAL_JUDGE_ERROR",
       stderr:
-        runResult.stderr.trim() ||
-        `Sandbox exited unexpectedly (code ${runResult.code ?? "unknown"}).`,
+        "Sandbox exited unexpectedly. Please retry.",
     };
   }
 
@@ -210,6 +238,10 @@ export async function executeInSandbox(
   };
 }
 
+export function executeInSandbox(payload: CompilerJobPayload) {
+  return executeSingleCase(payload, 256);
+}
+
 export async function executeBatchInSandbox(params: {
   language: ProgrammingLanguage;
   files: Array<{ name: string; content: string }>;
@@ -219,106 +251,26 @@ export async function executeBatchInSandbox(params: {
   memoryLimitMb?: number;
   stopOnError?: boolean;
 }): Promise<BatchSandboxOutcome> {
-  const safeFiles = params.files.map((file) => ({
-    name: assertSafeRelativeName(file.name),
-    content: file.content,
-  }));
-  const safeEntry = assertSafeRelativeName(params.entryFile);
-
-  const hardTimeoutMs =
-    18_000 + params.testCases.length * (params.timeoutMs + 500);
-
-  const runResult = await runContainerizedJob(
-    JSON.stringify({
-      mode: "batch",
-      language: params.language,
-      entryFile: safeEntry,
-      files: safeFiles,
-      testCases: params.testCases,
-      timeoutMs: params.timeoutMs,
-      memoryLimitMb: params.memoryLimitMb ?? 256,
-      stopOnError: params.stopOnError ?? true,
-    }),
-    hardTimeoutMs,
-    params.memoryLimitMb ?? 256,
-  );
-
-  if (runResult.killedByWatchdog) {
-    return {
-      verdict: "TIME_LIMIT_EXCEEDED",
-      compileOutput: "",
-      diagnostics: [],
-      stderr: `Batch container exceeded ${hardTimeoutMs}ms watchdog limit.`,
-      results: [],
-    };
-  }
-
-  const resultLine = runResult.stdout
-    .split("\n")
-    .find((line) => line.startsWith(RESULT_PREFIX));
-
-  if (!resultLine) {
-    if (runResult.code === 137) {
-      return {
-        verdict: "MEMORY_LIMIT_EXCEEDED",
-        compileOutput: "",
-        diagnostics: [],
-        stderr: "Sandbox container terminated by cgroup memory limit.",
-        results: [],
-      };
+  const results: BatchSandboxCaseResult[] = [];
+  // Deliberately trade compile-once speed for isolation: no other test case
+  // input or mutable workspace is ever present in this container.
+  for (const tc of params.testCases) {
+    const result = await executeSingleCase({
+      jobId: randomUUID(), userId: null, language: params.language,
+      files: params.files, entryFile: params.entryFile, stdin: tc.input,
+      timeoutMs: params.timeoutMs, createdAt: new Date().toISOString(),
+    }, params.memoryLimitMb ?? 256);
+    if (result.verdict === "COMPILATION_ERROR" || result.verdict === "INTERNAL_JUDGE_ERROR") {
+      return { verdict: result.verdict, compileOutput: result.compileOutput ?? "",
+        diagnostics: result.diagnostics ?? [], stderr: result.stderr ?? "", results };
     }
-    return {
-      verdict: "INTERNAL_JUDGE_ERROR",
-      compileOutput: "",
-      diagnostics: [],
-      stderr:
-        runResult.stderr.trim() ||
-        `Batch sandbox exited unexpectedly (code ${runResult.code ?? "unknown"}).`,
-      results: [],
-    };
+    results.push({
+      id: tc.id, verdict: result.verdict ?? "INTERNAL_JUDGE_ERROR",
+      stdout: result.stdout ?? "", stderr: result.stderr ?? "",
+      exitCode: result.exitCode ?? null, executionTimeMs: result.executionTimeMs ?? null,
+      peakMemoryKb: result.peakMemoryKb ?? null,
+    });
+    if ((params.stopOnError ?? true) && result.verdict !== "ACCEPTED") break;
   }
-
-  const parsed = JSON.parse(
-    resultLine.slice(RESULT_PREFIX.length),
-  ) as RawContainerCaseOutput;
-
-  if (parsed.verdict === "COMPILATION_ERROR") {
-    return {
-      verdict: "COMPILATION_ERROR",
-      compileOutput: parsed.compileOutput ?? "",
-      diagnostics: parseCompilerDiagnostics(parsed.compileOutput, safeEntry),
-      stderr: "",
-      results: [],
-    };
-  }
-
-  if (parsed.verdict === "INTERNAL_JUDGE_ERROR") {
-    return {
-      verdict: "INTERNAL_JUDGE_ERROR",
-      compileOutput: "",
-      diagnostics: [],
-      stderr: parsed.stderr ?? "Internal judge error.",
-      results: [],
-    };
-  }
-
-  const mappedResults: BatchSandboxCaseResult[] = (parsed.results ?? []).map(
-    (item, idx) => ({
-      id: item.id ?? params.testCases[idx]?.id ?? String(idx),
-      verdict: item.verdict,
-      stdout: item.stdout ?? "",
-      stderr: item.stderr ?? "",
-      exitCode: item.exitCode ?? null,
-      executionTimeMs: item.executionTimeMs ?? null,
-      peakMemoryKb: item.peakMemoryKb ?? null,
-    }),
-  );
-
-  return {
-    verdict: "ACCEPTED",
-    compileOutput: "",
-    diagnostics: [],
-    stderr: "",
-    results: mappedResults,
-  };
+  return { verdict: "ACCEPTED", compileOutput: "", diagnostics: [], stderr: "", results };
 }

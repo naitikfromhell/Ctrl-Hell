@@ -9,6 +9,7 @@ import { loginSchema, RESERVED_USERNAMES } from "./validators/auth";
 import { verifyPassword } from "./password";
 import { sanitizeUsernameBase } from "./utils";
 import { logger } from "./logger";
+import { checkRateLimit, getClientIp } from "./rate-limit";
 
 async function allocateUniqueUsername(seedInput: string): Promise<string> {
   const base = sanitizeUsernameBase(seedInput);
@@ -47,20 +48,25 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         identifier: { label: "Email or Username", type: "text" },
         password: { label: "Password", type: "password" },
       },
-      async authorize(rawCredentials) {
+      async authorize(rawCredentials, request) {
+        const ipRate = await checkRateLimit(`login:source:${getClientIp(request)}`, 60, 15 * 60_000);
+        if (!ipRate.allowed) return null;
         const parsed = loginSchema.safeParse(rawCredentials);
         if (!parsed.success) {
           return null;
         }
 
         const { identifier, password } = parsed.data;
+        const accountRate = await checkRateLimit(`login:account:${identifier.toLowerCase()}`, 10, 15 * 60_000);
+        if (!accountRate.allowed) return null;
         const user = await prisma.user.findFirst({
           where: identifier.includes("@")
             ? { email: identifier }
             : { username: identifier },
         });
 
-        if (!user || !user.passwordHash || user.isBanned) {
+        if (!user || !user.passwordHash || user.isBanned ||
+            (user.role === "ADMIN" && password === "ChangeMe!CtrlHell2026")) {
           return null;
         }
 
@@ -135,7 +141,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       }
       return true;
     },
-    async jwt({ token, user, trigger }) {
+    async jwt({ token, user }) {
       if (user) {
         token.sub = user.id;
         token.username = user.username ?? null;
@@ -145,7 +151,8 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         token.picture = user.image ?? token.picture;
       }
 
-      if (trigger === "update" || (token.sub && !token.username)) {
+      // The database, not a previously issued JWT, is authoritative.
+      if (token.sub) {
         const fresh = await prisma.user.findUnique({
           where: { id: token.sub as string },
           select: {
@@ -162,6 +169,9 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           token.isBanned = fresh.isBanned;
           token.name = fresh.name;
           token.picture = fresh.image;
+        } else {
+          token.role = "USER";
+          token.isBanned = true;
         }
       }
 

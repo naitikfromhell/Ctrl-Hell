@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { reserveExecutionSlot, releaseExecutionSlot } from "@/lib/execution-admission";
 import { NextResponse } from "next/server";
 import { UserRole } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
@@ -27,9 +29,14 @@ export async function POST(
     return NextResponse.json({ error: "Problem not found." }, { status: 404 });
   }
 
+  const submissionId = randomUUID();
+  if (!(await reserveExecutionSlot(submissionId, `user:${guard.actor.id}`))) {
+    return NextResponse.json({ error: "Judge capacity reached. Try again shortly." }, { status: 429 });
+  }
   const submission = await prisma.$transaction(async (tx) => {
     const created = await tx.submission.create({
       data: {
+        id: submissionId,
         userId: guard.actor.id,
         problemId: problem.id,
         language: problem.referenceLanguage,
@@ -50,13 +57,16 @@ export async function POST(
       },
     });
     return created;
+  }).catch(async (error) => {
+    await releaseExecutionSlot(submissionId).catch(() => {});
+    throw error;
   });
 
   await getJudgeQueue().add(
     "judge-submission",
     { submissionId: submission.id },
     { jobId: submission.id },
-  );
+  ).catch(() => { /* persisted submission will be dispatched by worker recovery */ });
 
   return NextResponse.json(
     {

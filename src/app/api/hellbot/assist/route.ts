@@ -9,7 +9,7 @@ import {
 import type { HellBotProblemContext } from "@/lib/hellbot/types";
 import { logger } from "@/lib/logger";
 import { prisma } from "@/lib/prisma";
-import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { checkRateLimit } from "@/lib/rate-limit";
 import { requireApiAuth } from "@/lib/rbac";
 import { hellbotAssistSchema } from "@/lib/validators/hellbot";
 
@@ -30,9 +30,8 @@ export async function POST(request: Request) {
     );
   }
 
-  const ip = getClientIp(request);
   const rate = await checkRateLimit(
-    `hellbot:${guard.actor.id}:${ip}`,
+    `hellbot:${guard.actor.id}`,
     20,
     5 * 60_000,
   );

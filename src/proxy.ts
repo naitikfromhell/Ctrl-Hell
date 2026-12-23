@@ -22,7 +22,7 @@ export const proxy = auth((req) => {
   const { pathname, search } = req.nextUrl;
   const sessionUser = req.auth?.user;
 
-  if (sessionUser?.isBanned && !pathname.startsWith("/api/auth")) {
+  if (sessionUser?.isBanned && !pathname.startsWith("/api/") && pathname !== "/login") {
     const loginUrl = new URL("/login?error=Suspended", req.url);
     return applySecurityHeaders(NextResponse.redirect(loginUrl));
   }
@@ -34,10 +34,6 @@ export const proxy = auth((req) => {
     const loginUrl = new URL("/login", req.url);
     loginUrl.searchParams.set("callbackUrl", `${pathname}${search}`);
     return applySecurityHeaders(NextResponse.redirect(loginUrl));
-  }
-
-  if (pathname.startsWith("/admin") && sessionUser?.role !== "ADMIN") {
-    return applySecurityHeaders(NextResponse.redirect(new URL("/", req.url)));
   }
 
   const isAuthPage = AUTH_PAGES.some((page) => pathname === page);

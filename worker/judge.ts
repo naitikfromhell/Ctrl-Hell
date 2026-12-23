@@ -31,7 +31,7 @@ async function publishProblemRunResult(
   result: ProblemRunResult,
 ) {
   const serialized = JSON.stringify(result);
-  await publisher.set(problemRunJobKey(result.jobId), serialized, "EX", 600);
+  await publisher.set(problemRunJobKey(result.jobId), serialized, "EX", 1800);
   await publisher.publish(problemRunEventChannel(result.jobId), serialized);
 }
 
@@ -219,14 +219,15 @@ export async function processSubmissionJob(
     },
   });
 
-  if (!submission) return;
+  if (!submission || !["QUEUED", "RUNNING"].includes(submission.verdict)) return;
 
   const totalCount = submission.problem.testCases.length;
 
-  await prisma.submission.update({
-    where: { id: submission.id },
+  const started = await prisma.submission.updateMany({
+    where: { id: submission.id, verdict: { in: ["QUEUED", "RUNNING"] } },
     data: { verdict: "RUNNING", totalCount },
   });
+  if (!started.count) return;
 
   await publishJudgeSnapshot(publisher, {
     submissionId: submission.id,
@@ -252,7 +253,7 @@ export async function processSubmissionJob(
     stopOnError: true,
   });
 
-  let finalVerdict: SubmissionVerdict = "ACCEPTED";
+  let finalVerdict: SubmissionVerdict = totalCount ? "ACCEPTED" : "INTERNAL_JUDGE_ERROR";
   let passedCount = 0;
   let maxTimeMs: number | null = null;
   let maxMemKb: number | null = null;
@@ -344,7 +345,18 @@ export async function processSubmissionJob(
 
   const completedAt = new Date();
 
-  await prisma.$transaction(async (tx) => {
+  const committed = await prisma.$transaction(async (tx) => {
+    if (submission.contestId) {
+      await tx.$queryRaw`SELECT id FROM "Contest" WHERE id = ${submission.contestId} FOR UPDATE`;
+    }
+    // Serialize XP, progress and achievements for every submission by this user.
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${submission.userId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM "Submission" WHERE id = ${submission.id} FOR UPDATE`;
+    const current = await tx.submission.findUnique({
+      where: { id: submission.id }, select: { verdict: true, isFlagged: true },
+    });
+    if (!current || !["QUEUED", "RUNNING"].includes(current.verdict)) return false;
+
     await tx.submission.update({
       where: { id: submission.id },
       data: {
@@ -429,10 +441,12 @@ export async function processSubmissionJob(
       });
     }
 
-    if (submission.contestId && !submission.isFlagged) {
+    if (submission.contestId && !current.isFlagged) {
       await recalculateContestStandings(tx, submission.contestId);
     }
-  });
+    return true;
+  }, { timeout: 30_000, maxWait: 10_000 });
+  if (!committed) return;
 
   await publishJudgeSnapshot(publisher, {
     submissionId: submission.id,
