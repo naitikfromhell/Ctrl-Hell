@@ -5,3 +5,6 @@ playwright-report
 .env
 .git
 *.log
+
+private-judge-data/
+*.judge-private.json

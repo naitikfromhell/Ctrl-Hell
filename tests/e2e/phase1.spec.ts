@@ -197,7 +197,7 @@ test.describe("Phase 1 End-to-End Platform Verification", () => {
       .fill(process.env.SEED_ADMIN_EMAIL || "admin@ctrlhell.dev");
     await adminPage
       .getByLabel("Password")
-      .fill(process.env.SEED_ADMIN_PASSWORD || "ChangeMe!CtrlHell2026");
+      .fill(process.env.SEED_ADMIN_PASSWORD ?? "");
     await adminPage.getByRole("button", { name: "Authenticate" }).click();
     await expect(adminPage).toHaveURL(/\/$/);
 

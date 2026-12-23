@@ -40,3 +40,9 @@ next-env.d.ts
 
 # Prisma
 /prisma/dev.db*
+
+# Private production judge seed data
+/private-judge-data/
+*.judge-private.json
+
+__pycache__/

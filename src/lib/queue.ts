@@ -113,14 +113,18 @@ export function judgeEventChannel(submissionId: string): string {
   return `judge:events:${submissionId}`;
 }
 
-export function getBullMqConnectionConfig() {
+export function getBullMqConnectionConfig(worker = true) {
   const raw = process.env.REDIS_URL || "redis://localhost:6379";
   const parsed = new URL(raw);
   return {
     host: parsed.hostname || "localhost",
     port: parsed.port ? Number(parsed.port) : 6379,
-    password: parsed.password || undefined,
-    maxRetriesPerRequest: null as null,
+    username: parsed.username ? decodeURIComponent(parsed.username) : undefined,
+    password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
+    db: parsed.pathname.length > 1 ? Number(parsed.pathname.slice(1)) : 0,
+    ...(parsed.protocol === "rediss:" ? { tls: {} } : {}),
+    maxRetriesPerRequest: worker ? null : 1,
+    connectTimeout: 5000,
   };
 }
 
@@ -134,7 +138,7 @@ export function getCompilerRunQueue(): Queue<CompilerJobPayload> {
     globalForQueue.compilerQueue = new Queue<CompilerJobPayload>(
       COMPILER_RUN_QUEUE_NAME,
       {
-        connection: getBullMqConnectionConfig(),
+        connection: getBullMqConnectionConfig(false),
         defaultJobOptions: {
           attempts: 1,
           removeOnComplete: 100,
@@ -153,7 +157,7 @@ export function getJudgeQueue(): Queue<
     globalForQueue.judgeQueue = new Queue<
       JudgeSubmissionJobPayload | ProblemRunJobPayload
     >(JUDGE_QUEUE_NAME, {
-      connection: getBullMqConnectionConfig(),
+      connection: getBullMqConnectionConfig(false),
       defaultJobOptions: {
         attempts: 1,
         removeOnComplete: 200,

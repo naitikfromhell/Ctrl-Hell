@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { reserveExecutionSlot, releaseExecutionSlot } from "@/lib/execution-admission";
 import { NextResponse } from "next/server";
 import { UserRole } from "@prisma/client";
 import {
@@ -7,7 +9,7 @@ import {
 import { logger } from "@/lib/logger";
 import { prisma } from "@/lib/prisma";
 import { getJudgeQueue } from "@/lib/queue";
-import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { checkRateLimit } from "@/lib/rate-limit";
 import { requireApiAuth } from "@/lib/rbac";
 import { problemSubmitSchema } from "@/lib/validators/judge";
 
@@ -18,9 +20,8 @@ export async function POST(
   const guard = await requireApiAuth();
   if (!guard.ok) return guard.response;
 
-  const ip = getClientIp(request);
   const rate = await checkRateLimit(
-    `submit:${guard.actor.id}:${ip}`,
+    `submit:${guard.actor.id}`,
     15,
     60_000,
   );
@@ -118,33 +119,51 @@ export async function POST(
     // If phase === "ENDED", submission runs cleanly as post-contest upsolving (contestId = null)
   }
 
+  const submissionId = randomUUID();
+  let persisted = false;
   try {
-    const submission = await prisma.submission.create({
-      data: {
-        userId: guard.actor.id,
-        problemId: problem.id,
-        contestId,
-        language: parsed.data.language,
-        code: parsed.data.code,
-        verdict: "QUEUED",
-        totalCount: problem._count.testCases,
-        isFlagged,
-        flagReason,
-      },
-      select: {
-        id: true,
-        verdict: true,
-        totalCount: true,
-        createdAt: true,
-      },
+    if (!(await reserveExecutionSlot(submissionId, `user:${guard.actor.id}`))) {
+      return NextResponse.json({ error: "Judge capacity reached. Try again shortly." }, { status: 429 });
+    }
+    const submission = await prisma.$transaction(async (tx) => {
+      if (contestId) {
+        await tx.$queryRaw`SELECT id FROM "Contest" WHERE id = ${contestId} FOR UPDATE`;
+        const current = await tx.contest.findUnique({ where: { id: contestId },
+          select: { startsAt: true, endsAt: true, isPublished: true, ratingProcessedAt: true } });
+        if (!current || !current.isPublished || current.ratingProcessedAt || getContestPhase(current) !== "LIVE") return null;
+      }
+      return tx.submission.create({
+        data: {
+          id: submissionId,
+          userId: guard.actor.id,
+          problemId: problem.id,
+          contestId,
+          language: parsed.data.language,
+          code: parsed.data.code,
+          verdict: "QUEUED",
+          totalCount: problem._count.testCases,
+          isFlagged,
+          flagReason,
+        },
+        select: {
+          id: true,
+          verdict: true,
+          totalCount: true,
+          createdAt: true,
+        },
+      });
     });
+    if (!submission) {
+      await releaseExecutionSlot(submissionId).catch(() => {});
+      return NextResponse.json({ error: "Contest submission window has ended." }, { status: 409 });
+    }
 
-    const queue = getJudgeQueue();
-    await queue.add(
-      "judge-submission",
-      { submissionId: submission.id },
-      { jobId: submission.id },
-    );
+    persisted = true;
+    try {
+      await getJudgeQueue().add("judge-submission", { submissionId: submission.id }, { jobId: submission.id });
+    } catch (err) {
+      logger.warn("Submission persisted; worker reconciliation will retry dispatch", { submissionId: submission.id, error: err });
+    }
 
     return NextResponse.json(
       {
@@ -156,6 +175,7 @@ export async function POST(
       { status: 202 },
     );
   } catch (err) {
+    if (!persisted) await releaseExecutionSlot(submissionId).catch(() => {});
     logger.error("Failed to create submission", {
       userId: guard.actor.id,
       problemSlug: slug,

@@ -1,5 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
-import path from "node:path";
+import "./env";
+import { releaseExecutionSlot } from "../src/lib/execution-admission";
+import { prisma } from "../src/lib/prisma";
+import { markSubmissionFailed, startSubmissionReconciler } from "./recovery";
 import { Worker } from "bullmq";
 import Redis from "ioredis";
 import {
@@ -7,6 +9,8 @@ import {
   JUDGE_QUEUE_NAME,
   compilerEventChannel,
   compilerJobKey,
+  problemRunJobKey,
+  problemRunEventChannel,
   getBullMqConnectionConfig,
   type CompilerJobPayload,
   type CompilerJobResult,
@@ -16,38 +20,19 @@ import {
 import { executeInSandbox } from "./sandbox";
 import { processProblemRunJob, processSubmissionJob } from "./judge";
 
-function loadEnvFile() {
-  const envPath = path.resolve(process.cwd(), ".env");
-  if (!existsSync(envPath)) return;
-  const lines = readFileSync(envPath, "utf8").split("\n");
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx === -1) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    let val = trimmed.slice(eqIdx + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1);
-    }
-    if (process.env[key] === undefined) {
-      process.env[key] = val;
-    }
-  }
-}
-
-loadEnvFile();
 
 const redisUrl = process.env.REDIS_URL || "redis://localhost:6379";
 const publisher = new Redis(redisUrl, { maxRetriesPerRequest: null });
-const concurrency = Number(process.env.JUDGE_CONCURRENCY || 4);
+function concurrencyLimit(raw: string | undefined, fallback: number) {
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 1 && value <= 16 ? value : fallback;
+}
+const judgeConcurrency = concurrencyLimit(process.env.JUDGE_CONCURRENCY, 2);
+const compilerConcurrency = concurrencyLimit(process.env.COMPILER_CONCURRENCY, 2);
 
 async function publishUpdate(result: CompilerJobResult) {
   const serialized = JSON.stringify(result);
-  await publisher.set(compilerJobKey(result.jobId), serialized, "EX", 600);
+  await publisher.set(compilerJobKey(result.jobId), serialized, "EX", 1800);
   await publisher.publish(compilerEventChannel(result.jobId), serialized);
 }
 
@@ -73,64 +58,104 @@ const compilerWorker = new Worker<CompilerJobPayload>(
       await publishUpdate(completed);
       return completed;
     } catch (err) {
+      console.error("[ctrlhell-worker] compiler execution failed", err);
       const failed: CompilerJobResult = {
         jobId,
         status: "COMPLETED",
         verdict: "INTERNAL_JUDGE_ERROR",
-        stderr:
-          err instanceof Error ? err.message : "Unexpected judge worker error.",
+        stderr: "Execution worker could not complete the job. Please retry.",
         updatedAt: new Date().toISOString(),
       };
       await publishUpdate(failed);
       return failed;
+    } finally {
+      await releaseExecutionSlot(jobId).catch(() => {});
     }
   },
   {
     connection: getBullMqConnectionConfig(),
-    concurrency,
+    concurrency: compilerConcurrency,
   },
 );
 
 const judgeWorker = new Worker<JudgeSubmissionJobPayload | ProblemRunJobPayload>(
   JUDGE_QUEUE_NAME,
   async (job) => {
-    if ("submissionId" in job.data) {
-      await processSubmissionJob(publisher, job.data.submissionId);
-      return { submissionId: job.data.submissionId };
+    const id = "submissionId" in job.data ? job.data.submissionId : job.data.jobId;
+    try {
+      if ("submissionId" in job.data) {
+        await processSubmissionJob(publisher, id);
+        return { submissionId: id };
+      }
+      await processProblemRunJob(publisher, job.data);
+      return { jobId: id };
+    } catch (err) {
+      console.error("[ctrlhell-worker] judge execution failed", err);
+      if ("submissionId" in job.data) {
+        await markSubmissionFailed(publisher, id);
+      } else {
+        await publishProblemFailure(id);
+      }
+      throw err;
+    } finally {
+      await releaseExecutionSlot(id).catch(() => {});
     }
-    await processProblemRunJob(publisher, job.data);
-    return { jobId: job.data.jobId };
   },
   {
     connection: getBullMqConnectionConfig(),
-    concurrency,
+    concurrency: judgeConcurrency,
   },
 );
 
 compilerWorker.on("ready", () => {
   console.log(
-    `[ctrlhell-worker] Compiler queue "${COMPILER_RUN_QUEUE_NAME}" ready (concurrency=${concurrency})`,
+    `[ctrlhell-worker] Compiler queue "${COMPILER_RUN_QUEUE_NAME}" ready (concurrency=${compilerConcurrency})`,
   );
 });
 
 judgeWorker.on("ready", () => {
   console.log(
-    `[ctrlhell-worker] Judge queue "${JUDGE_QUEUE_NAME}" ready (concurrency=${concurrency})`,
+    `[ctrlhell-worker] Judge queue "${JUDGE_QUEUE_NAME}" ready (concurrency=${judgeConcurrency})`,
   );
 });
 
+async function publishProblemFailure(jobId: string) {
+  const snapshot = JSON.stringify({
+    jobId, status: "COMPLETED", verdict: "INTERNAL_JUDGE_ERROR",
+    errorMessage: "Judge could not complete the run. Please retry.", updatedAt: new Date().toISOString(),
+  });
+  await publisher.set(problemRunJobKey(jobId), snapshot, "EX", 1800);
+  await publisher.publish(problemRunEventChannel(jobId), snapshot);
+}
+
+compilerWorker.on("error", (error) => console.error("[ctrlhell-worker] compiler worker error", error));
+judgeWorker.on("error", (error) => console.error("[ctrlhell-worker] judge worker error", error));
 compilerWorker.on("failed", (job, err) => {
   console.error(`[ctrlhell-worker] Compiler job ${job?.id ?? "unknown"} failed:`, err);
+  if (job) void publishUpdate({
+    jobId: job.data.jobId, status: "COMPLETED", verdict: "INTERNAL_JUDGE_ERROR",
+    stderr: "Execution worker failed.", updatedAt: new Date().toISOString(),
+  }).catch(console.error);
+  if (job?.id) void releaseExecutionSlot(job.id).catch(() => {});
 });
 
 judgeWorker.on("failed", (job, err) => {
   console.error(`[ctrlhell-worker] Judge job ${job?.id ?? "unknown"} failed:`, err);
+  if (job) {
+    const id = "submissionId" in job.data ? job.data.submissionId : job.data.jobId;
+    void ("submissionId" in job.data ? markSubmissionFailed(publisher, id) : publishProblemFailure(id)).catch(console.error);
+    void releaseExecutionSlot(id).catch(() => {});
+  }
 });
 
+const stopReconciler = startSubmissionReconciler(publisher);
+
 async function shutdown(signal: string) {
+  stopReconciler();
   console.log(`[ctrlhell-worker] Received ${signal}, shutting down...`);
   await Promise.all([compilerWorker.close(), judgeWorker.close()]);
   publisher.disconnect();
+  await prisma.$disconnect();
   process.exit(0);
 }
 

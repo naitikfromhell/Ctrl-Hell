@@ -1,3 +1,5 @@
+> Historical verification report for the original implementation. The backend-hardening branch changes execution, auth, and seeding; these earlier test results do **not** certify the new revision. See DEPLOYMENT.md for required rollout verification.
+
 # Ctrl+Hell — Final Implementation & Verification Report
 
 **Tagline:** *Enter the Hell. Master the Code.*

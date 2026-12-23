@@ -56,7 +56,7 @@ docker build -t ctrlhell-judge-sandbox:latest docker/judge
 This applies all Prisma migrations and seeds:
 - 8 **Hell Rank** tiers (`Rookie` → `Final Boss`)
 - 8 **Achievements**
-- Baseline Admin account (`admin@ctrlhell.dev` / `ChangeMe!CtrlHell2026` unless overridden in `.env`)
+- Optional administrator account (set a unique `SEED_ADMIN_PASSWORD` of at least 16 characters; otherwise local seeding skips the administrator)
 - 105 original tested DSA problems across 21 topics
 - 8 structured **Study Roadmaps**
 - 3 timed contests & baseline announcement
@@ -65,6 +65,8 @@ This applies all Prisma migrations and seeds:
 npx prisma migrate deploy
 npx prisma db seed
 ```
+
+For admin/e2e tests, configure the same explicit seed administrator credentials. Production seeding requires privately supplied hidden cases; see [DEPLOYMENT.md](DEPLOYMENT.md). Existing public seed tests are demo data, not private contest material.
 
 ### 5. Run Web App + BullMQ Judge Worker
 Open two terminals (or run worker in background):

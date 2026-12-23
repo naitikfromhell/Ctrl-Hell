@@ -159,8 +159,8 @@ test.describe("Phase 5 Contests, Community, Global Search, Playlists & RBAC Admi
     const adminCtx = await browser.newContext();
     const adminPage = await adminCtx.newPage();
     await adminPage.goto("/login?callbackUrl=%2Fadmin");
-    await adminPage.getByLabel("Email or Username").fill("admin@ctrlhell.dev");
-    await adminPage.getByLabel("Password").fill("ChangeMe!CtrlHell2026");
+    await adminPage.getByLabel("Email or Username").fill(process.env.SEED_ADMIN_EMAIL || "admin@ctrlhell.dev");
+    await adminPage.getByLabel("Password").fill(process.env.SEED_ADMIN_PASSWORD ?? "");
     await adminPage.getByRole("button", { name: "Authenticate" }).click();
     await adminPage.waitForURL(/\/admin/, { timeout: 15_000 });
     await expect(
