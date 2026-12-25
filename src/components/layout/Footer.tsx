@@ -8,7 +8,7 @@ export function Footer() {
         <div className="flex flex-col gap-1.5">
           <CtrlHellLogo size="sm" />
           <p className="font-mono text-xs text-ink-muted">
-            Enter the Hell. Master the Code. · Hardened Competitive Judge Platform
+            Enter the Hell. Master the Code. · Pay in reps. Wake in peace.
           </p>
         </div>
 
