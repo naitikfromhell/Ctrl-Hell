@@ -129,10 +129,6 @@ export default async function HomePage() {
               <span className="mt-1 block text-crimson">Master the Code.</span>
             </h1>
 
-            <p className="font-mono text-sm font-medium tracking-wide text-orange">
-              Pay in reps. Wake in peace.
-            </p>
-
             <p className="max-w-2xl text-base leading-relaxed text-ink-secondary sm:text-lg">
               A precision-engineered competitive coding arena combining VS Code
               ergonomics, sandboxed multi-language judging, original algorithmic
